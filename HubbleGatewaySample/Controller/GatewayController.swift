@@ -14,6 +14,9 @@ import UIKit
 /// - Bridges ``ScanListener`` callbacks onto the `@MainActor` and maintains
 ///   a deduped ``DiscoveredDevice`` list keyed on `serviceData` (the
 ///   peripheral identifier rotates with the beacon's advertised address).
+/// - Coalesces that list: listener callbacks arrive per advertisement, so
+///   they only touch an index, and the observable array is republished on a
+///   500 ms timer rather than once per callback.
 ///
 /// Anything UI-flow related (alerts, blocker text, text-field state) lives
 /// in ``AppModel`` next door — keep that boundary when adopting.
@@ -36,6 +39,8 @@ final class GatewayController {
 
     private(set) var discoveredDevices: [DiscoveredDevice] = []
     private var deviceIndex: [Data: DiscoveredDevice] = [:]
+    /// Set by ``ingest(_:)``, cleared by ``republishDevicesIfNeeded()``.
+    private var devicesNeedRepublish = false
 
     // MARK: - Internals
 
@@ -98,6 +103,7 @@ final class GatewayController {
         HubbleGateway.shared.deleteAllData()
         deviceIndex = [:]
         discoveredDevices = []
+        devicesNeedRepublish = false
         refresh()
     }
 
@@ -108,6 +114,7 @@ final class GatewayController {
     func clearDiscoveredDevices() {
         deviceIndex = [:]
         discoveredDevices = []
+        devicesNeedRepublish = false
     }
 
     func registerNow() async throws {
@@ -193,6 +200,17 @@ final class GatewayController {
         scanCollector = collector
     }
 
+    /// Called once per raw advertisement (strictly, once per matching
+    /// service-data block) — the SDK notifies listeners above its own dedup,
+    /// and the foreground scan runs with duplicates allowed, so each nearby
+    /// beacon lands several calls per second on the main actor and the total
+    /// scales with how many beacons are in range.
+    ///
+    /// This method therefore does the cheap thing only: update the index and
+    /// set `devicesNeedRepublish`. The observable `discoveredDevices` array
+    /// is re-sorted and republished at most once per `republishInterval`
+    /// from ``startPolling()``, so SwiftUI re-renders on a fixed budget
+    /// instead of once per advertisement.
     private func ingest(_ result: GatewayScanResult) {
         // Fan out to every active AsyncStream subscriber. Yields are
         // cheap; the bufferingPolicy on each stream drops oldest events
@@ -222,17 +240,37 @@ final class GatewayController {
                 sightingCount: 1
             )
         }
+        devicesNeedRepublish = true
+    }
+
+    /// Publishes the accumulated index to the observable array if anything
+    /// changed since the last republish. Called from the poll loop.
+    private func republishDevicesIfNeeded() {
+        guard devicesNeedRepublish else { return }
+        devicesNeedRepublish = false
         discoveredDevices = deviceIndex.values.sorted { $0.lastSeen > $1.lastSeen }
     }
 
     // MARK: - Polling + lifecycle
 
+    /// How often the device list is re-sorted and republished to SwiftUI.
+    /// Anything in 0.5–1 s keeps the list feeling live while decoupling
+    /// re-renders from the advertisement rate.
+    private static let republishInterval: Duration = .milliseconds(500)
+    /// How often the SDK state mirrors are refreshed, as a multiple of
+    /// `republishInterval` (10 x 500 ms = the original 5 s poll).
+    private static let refreshEveryNTicks = 10
+
     private func startPolling() {
         pollTask?.cancel()
         pollTask = Task { @MainActor [weak self] in
+            var tick = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
-                self?.refresh()
+                try? await Task.sleep(for: Self.republishInterval)
+                guard let self else { return }
+                self.republishDevicesIfNeeded()
+                tick += 1
+                if tick % Self.refreshEveryNTicks == 0 { self.refresh() }
             }
         }
     }
