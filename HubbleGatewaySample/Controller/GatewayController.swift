@@ -16,7 +16,9 @@ import UIKit
 ///   peripheral identifier rotates with the beacon's advertised address).
 /// - Coalesces that list: listener callbacks arrive per raw sighting, so
 ///   they only touch an index, and the observable array is republished on a
-///   500 ms coalescing window rather than once per callback.
+///   500 ms coalescing window rather than once per callback. While the app
+///   is in the background nothing is republished at all; the index catches
+///   up in one republish on `didBecomeActive`.
 ///
 /// Anything UI-flow related (alerts, blocker text, text-field state) lives
 /// in ``AppModel`` next door — keep that boundary when adopting.
@@ -224,6 +226,14 @@ final class GatewayController {
     /// is re-sorted and republished at most once per `republishInterval`
     /// from ``scheduleRepublish()``, so SwiftUI re-renders on a fixed budget
     /// instead of once per sighting.
+    ///
+    /// In the background no window is opened at all. A gateway app spends
+    /// nearly all its life there with beacons in range, and nobody can see
+    /// the list, yet a full re-sort plus SwiftUI diff on every window would
+    /// make the host app's own UI its biggest background CPU cost — larger
+    /// than the SDK's scanning and uploads. The flag stays set, and the
+    /// lifecycle observer
+    /// republishes once when the app becomes active again.
     private func ingest(_ result: GatewayScanResult) {
         // Fan out to every active AsyncStream subscriber. Yields are
         // cheap; the bufferingPolicy on each stream drops oldest events
@@ -254,6 +264,7 @@ final class GatewayController {
             )
         }
         devicesNeedRepublish = true
+        guard UIApplication.shared.applicationState != .background else { return }
         scheduleRepublish()
     }
 
@@ -280,7 +291,8 @@ final class GatewayController {
     }
 
     /// Publishes the accumulated index to the observable array if anything
-    /// changed since the last republish. Called from ``scheduleRepublish()``.
+    /// changed since the last republish. Called from ``scheduleRepublish()``
+    /// and from the `didBecomeActive` observer.
     private func republishDevicesIfNeeded() {
         guard devicesNeedRepublish else { return }
         devicesNeedRepublish = false
@@ -314,7 +326,10 @@ final class GatewayController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in
+                self?.republishDevicesIfNeeded()
+                self?.refresh()
+            }
         }
     }
 }

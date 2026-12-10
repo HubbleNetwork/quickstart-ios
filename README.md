@@ -126,7 +126,7 @@ just clone, add your SDK key, and run.
 | Async permission escalation (`GatewayPermissions.request(...)`) with a custom in-app explainer — the SDK never prompts on its own | `Controller/AppModel.swift` — `runStart()` + `presentAlwaysExplainerAndAwait()` |
 | Consuming `ScanStartResult` (missing-permission feedback from `startScanning()`) | `Controller/AppModel.swift` — `blockerMessage(for:)` |
 | SDK state mirror as an `@Observable` wrapper | `Controller/GatewayController.swift` |
-| Live BLE device list from `ScanListener` callbacks, deduped on `serviceData` (the peripheral identifier rotates) and coalesced into one republish per 500 ms window | `Controller/GatewayController.swift` + `Views/BleDevicesSection.swift` |
+| Live BLE device list from `ScanListener` callbacks, deduped on `serviceData` (the peripheral identifier rotates) and coalesced into one republish per 500 ms window (none while backgrounded) | `Controller/GatewayController.swift` + `Views/BleDevicesSection.swift` |
 | Reactive `AsyncStream<GatewayScanResult>` feed for multi-consumer subscribers | `GatewayController.discoveries()` |
 | Active-mode toggle (pins motion to `.moving`) | `Views/GatewaySection.swift` |
 | Upload diagnostics (pending / uploading / failed / last upload / bytes 24 h) | `Views/DiagnosticsSection.swift` |
@@ -174,7 +174,9 @@ no view state, no alert bindings. What it gives you:
   `AsyncStream<GatewayScanResult>` subscribers. The SDK notifies listeners
   above its own dedup, so callbacks arrive per sighting; the bridge only
   updates an index and opens a 500 ms republish window, so the observable
-  list re-renders at a fixed budget instead of once per sighting.
+  list re-renders at a fixed budget instead of once per sighting. In the
+  background it does not republish at all and catches up once when the
+  app becomes active.
 - Wait helpers (`waitForBluetoothPoweredOn`) that let start-flow
   callers surface a "radio is off" hint after scanning starts (the
   SDK's central is only created once Bluetooth permission is
